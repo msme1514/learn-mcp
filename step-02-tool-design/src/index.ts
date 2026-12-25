@@ -1,0 +1,219 @@
+import { createMcpHandler } from "agents/mcp/server";
+import { McpServer } from "@modelcontextprotocol/server";
+import { z } from "zod";
+
+const KEY_PREFIX = "note:";
+
+interface Env {
+  NOTES: KVNamespace;
+}
+
+type Note = { id: string; text: string; createdAt: string };
+
+function noteKey(id: string): string {
+  return `${KEY_PREFIX}${id}`;
+}
+
+// The agents SDK's createStatelessMcpHandler does not forward env to the factory
+// (it discards the second argument of the callable). We work around this with lazy
+// initialisation: the handler is created once per Worker isolate the first time
+// fetch() is called, capturing the env binding via closure. Because Cloudflare
+// always passes the same env object for every request within one isolate, this is
+// equivalent to creating the handler at module level.
+let _handler: ReturnType<typeof createMcpHandler> | null = null;
+
+function getHandler(env: Env): ReturnType<typeof createMcpHandler> {
+  if (_handler) return _handler;
+
+  _handler = createMcpHandler(
+    (_ctx) => {
+      const server = new McpServer({ name: "stockroom-step-02", version: "0.2.0" });
+
+      // ─── list_notes ────────────────────────────────────────────────────────
+      server.registerTool(
+        "list_notes",
+        {
+          description:
+            "List all account notes for a sales rep. Returns note IDs and a short preview. " +
+            "Use this tool when the user wants to see, browse or review their notes. " +
+            "Call get_note with a specific ID to read the full text of one note.",
+          inputSchema: z.object({
+            limit: z
+              .number()
+              .int()
+              .min(1)
+              .max(100)
+              .default(20)
+              .describe("Maximum number of notes to return (1–100). Default 20."),
+          }),
+          annotations: { readOnlyHint: true, openWorldHint: false },
+        },
+        async ({ limit }) => {
+          const list = await env.NOTES.list({ prefix: KEY_PREFIX, limit });
+          const previews = list.keys.map((k) => ({
+            id: k.name.slice(KEY_PREFIX.length),
+            preview: ((k.metadata as Record<string, string> | null)?.preview) ?? "",
+          }));
+          return {
+            content: [
+              {
+                type: "text" as const,
+                text:
+                  previews.length === 0
+                    ? "No notes yet."
+                    : `${previews.length} note(s):\n` +
+                      previews.map((n) => `• ${n.id}: ${n.preview}`).join("\n"),
+              },
+            ],
+            structuredContent: { notes: previews, total: previews.length },
+          };
+        }
+      );
+
+      // ─── get_note ──────────────────────────────────────────────────────────
+      server.registerTool(
+        "get_note",
+        {
+          description:
+            "Read the full text of a single account note by its ID. " +
+            "Use this tool when the user asks to read, view or open a specific note. " +
+            "Use list_notes first if you don't yet have the note ID.",
+          inputSchema: z.object({
+            id: z
+              .string()
+              .min(1)
+              .max(64)
+              .regex(
+                /^[a-zA-Z0-9_-]+$/,
+                "ID must contain only letters, digits, hyphens and underscores"
+              )
+              .describe("The note ID returned by list_notes or create_note."),
+          }),
+          annotations: { readOnlyHint: true, openWorldHint: false },
+        },
+        async ({ id }) => {
+          const raw = await env.NOTES.get(noteKey(id));
+          if (raw === null) {
+            return {
+              content: [
+                {
+                  type: "text" as const,
+                  text: `No note found with ID "${id}". Use list_notes to see the IDs of existing notes.`,
+                },
+              ],
+              isError: true,
+            };
+          }
+          const note = JSON.parse(raw) as Note;
+          return {
+            content: [{ type: "text" as const, text: `Note ${note.id}:\n${note.text}` }],
+            structuredContent: note,
+          };
+        }
+      );
+
+      // ─── create_note ───────────────────────────────────────────────────────
+      server.registerTool(
+        "create_note",
+        {
+          description:
+            "Create a new account note for a sales rep. " +
+            "Use this tool when the user wants to add, save or record a note. " +
+            "Returns the new note ID so you can reference it later.",
+          inputSchema: z.object({
+            id: z
+              .string()
+              .min(1)
+              .max(64)
+              .regex(
+                /^[a-zA-Z0-9_-]+$/,
+                "ID must contain only letters, digits, hyphens and underscores"
+              )
+              .describe(
+                "A short, unique identifier for this note (letters, digits, hyphens, underscores). " +
+                  "Example: 'karachi-foods-2026-12-26'."
+              ),
+            text: z.string().min(1).max(2000).describe("The note text. Maximum 2000 characters."),
+          }),
+          annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+        },
+        async ({ id, text }) => {
+          const existing = await env.NOTES.get(noteKey(id));
+          if (existing !== null) {
+            return {
+              content: [
+                {
+                  type: "text" as const,
+                  text: `A note with ID "${id}" already exists. Choose a different ID or delete the existing note first.`,
+                },
+              ],
+              isError: true,
+            };
+          }
+          const note: Note = { id, text, createdAt: new Date().toISOString() };
+          const preview = text.length > 60 ? text.slice(0, 57) + "…" : text;
+          await env.NOTES.put(noteKey(id), JSON.stringify(note), {
+            metadata: { preview },
+          });
+          return {
+            content: [{ type: "text" as const, text: `Note "${id}" created.` }],
+            structuredContent: note,
+          };
+        }
+      );
+
+      // ─── delete_note ───────────────────────────────────────────────────────
+      server.registerTool(
+        "delete_note",
+        {
+          description:
+            "Permanently delete an account note by its ID. This cannot be undone. " +
+            "Use this tool only when the user explicitly asks to delete or remove a note. " +
+            "Confirm the note ID with list_notes or get_note before deleting.",
+          inputSchema: z.object({
+            id: z
+              .string()
+              .min(1)
+              .max(64)
+              .regex(
+                /^[a-zA-Z0-9_-]+$/,
+                "ID must contain only letters, digits, hyphens and underscores"
+              )
+              .describe("The ID of the note to permanently delete."),
+          }),
+          annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true },
+        },
+        async ({ id }) => {
+          const existing = await env.NOTES.get(noteKey(id));
+          if (existing === null) {
+            return {
+              content: [
+                {
+                  type: "text" as const,
+                  text: `No note found with ID "${id}". Use list_notes to see existing note IDs.`,
+                },
+              ],
+              isError: true,
+            };
+          }
+          await env.NOTES.delete(noteKey(id));
+          return {
+            content: [{ type: "text" as const, text: `Note "${id}" deleted.` }],
+            structuredContent: { deleted: id },
+          };
+        }
+      );
+
+      return server;
+    },
+    { allowedOriginHostnames: "*" }
+  );
+
+  return _handler;
+}
+
+export default {
+  fetch(request: Request, env: Env, ctx: ExecutionContext): Response | Promise<Response> {
+    return getHandler(env)(request, env, ctx);
+  },
+} satisfies ExportedHandler<Env>;
