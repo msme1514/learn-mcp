@@ -1,0 +1,6 @@
+# Local development secrets for step-01-hello-world
+# Copy this file to .dev.vars and fill in real values.
+# Never commit .dev.vars — it is git-ignored.
+#
+# Step 01 has no secrets or bindings. This file is a placeholder
+# so the pattern is in place for later steps.
